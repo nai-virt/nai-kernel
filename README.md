@@ -5,7 +5,7 @@ Build and register custom XNU kernel caches for [naiv](https://github.com/nai-vi
 ## Install
 
 ```sh
-nix profile install github:nai-virt/nai-kernel
+nix profile add 'git+https://github.com/nai-virt/nai-kernel.git'
 naiv kernel ls
 ```
 
