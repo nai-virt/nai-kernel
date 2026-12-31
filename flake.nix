@@ -12,7 +12,7 @@
       mkPlugin = pkgs:
         let
           kclink = pkgs.fetchgit {
-            url = "https://github.com/nai-vm/xnulinux.git";
+            url = "https://github.com/nai-virt/xnulinux.git";
             rev = "125a2b21e8f3be506c8d7d658b7dc20b07b9dbc4";
             sparseCheckout = [
               "scripts/kclink"
@@ -53,7 +53,7 @@
           type = "app";
           program = "${self.packages.${system}.default}/bin/nai-kernel";
           meta = {
-            description = "Build, import, and list custom XNU kernels for nai";
+            description = "Build, import, and list custom XNU kernels for naiv";
           };
         };
       });
@@ -65,6 +65,8 @@
         in {
           default = pkgs.runCommand "nai-kernel-check" { } ''
             ${plugin}/bin/nai-kernel --help > $out
+            NAI_KERNEL_SCRIPT=${plugin}/libexec/nai-kernel/nai-kernel \
+              ${pkgs.python3}/bin/python3 ${./test_kernel.py}
             test -f ${plugin}/libexec/nai-kernel/scripts/kclink/kclink.py
             PYTHONPATH=${plugin}/libexec/nai-kernel/scripts/kclink \
               ${pkgs.python3}/bin/python3 -c 'import kclink, macho, kextld'

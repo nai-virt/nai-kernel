@@ -1,53 +1,58 @@
 # nai-kernel
 
-`nai-kernel` is the optional host-side plugin behind `nai kernel`. It imports, builds, and registers custom XNU kernel caches for nai.
+Build and register custom XNU kernel caches for [naiv](https://github.com/nai-virt/naiv) on Apple Silicon. The `naiv kernel` command runs `nai-kernel` from your `PATH`.
 
-It is a separate executable from the `nai` runtime. The runtime does not link against it, and it does not contain the XNU source or Apple's KDK, IPSW, or kernel caches.
-
-## Requirements
-
-- Apple Silicon macOS with Xcode's command-line tools (`xcrun`, `clang`, and `codesign`).
-- The Apple Kernel Debug Kit for the target macOS build, normally installed under `/Library/Developer/KDKs`.
-- A base `kernelcache.release.vma2` Mach-O, usually extracted from a local IPSW, or an explicit unpacked path.
-- XNU build objects for the target build. Point `NAI_XNU_DIR` at the working tree or pass `--obj-dir`.
-
-Apple components are obtained locally under Apple's terms. This repository does not redistribute them.
-
-## Installation
-
-With Nix, the flake provides the plugin together with the `kclink` and `wrap_im4p.py` it invokes:
+## Install
 
 ```sh
-nix run github:nai-vm/nai-kernel -- --help
-nix profile install github:nai-vm/nai-kernel
+nix profile install github:nai-virt/nai-kernel
+naiv kernel ls
 ```
 
-Without Nix, clone this repository and provide `kclink` separately:
+The Nix package includes [kclink](https://github.com/nai-virt/xnulinux/tree/125a2b21e8f3be506c8d7d658b7dc20b07b9dbc4/scripts/kclink) and [wrap_im4p.py](scripts/wrap_im4p.py). To run directly from a checkout, put this directory on `PATH` and set `NAI_KCLINK_DIR` to the directory containing `kclink.py` for builds.
+
+## Import a kernel cache
 
 ```sh
-export NAI_KCLINK_DIR=/path/to/xnulinux/scripts/kclink
-export NAI_XNU_DIR=$HOME/.nai/xnu
-./nai-kernel --help
+naiv kernel import ./kernelcache.im4p --build 25F71 --name naios
+naiv kernel ls --json
 ```
 
-`kclink` is maintained in the [nai-vm/xnulinux fork](https://github.com/nai-vm/xnulinux) under `GPL-2.0-only`. `wrap_im4p.py` is part of this repository.
+`--build` identifies the guest OS build. Both `25F71` and `26.5-25F71` register the kernel under `$NAI_DATA_DIR/kernels/25F71/naios/`. The default data directory is `~/.nai`. Importing a kernel leaves existing images unchanged.
 
-## Usage
+## Build from source
 
-The `nai` CLI dispatches `nai kernel ...` to `nai-kernel` on `PATH`:
+The supported target is Darwin on VMAPPLE for macOS 26.5 (25F71). You need Xcode, the matching [Kernel Debug Kit](https://developer.apple.com/download/all/), a macOS SDK prepared for XNU, and an unpacked `kernelcache.release.vma2` from the matching IPSW. Supply these files locally.
+
+Choose a workspace path without spaces. Follow the [XNU build prerequisites](https://github.com/nai-virt/xnu/blob/naios-26.5/README.md#prerequisites-for-external-developers) to prepare the SDK, including the XNU headers and libfirehose.
 
 ```sh
-nai kernel ls
-nai kernel import ./kernelcache.custom.im4p --build 26.5-25F71 --name naios
-nai kernel build 26.5-25F71 --name naios \
-  --obj-dir /path/to/BUILD/obj/RELEASE_ARM64_VMAPPLE \
+export NAI_XNU_DIR="$HOME/.nai/xnu"
+git clone --branch naios-26.5 https://github.com/nai-virt/xnu.git \
+  "$NAI_XNU_DIR/src/xnu-12377.121.6"
+
+naiv kernel build 26.5-25F71 --from-source --branch naios-26.5 \
+  --sdk /path/to/MacOSX.sdk \
   --base-kc /path/to/kernelcache.release.vma2.macho
 ```
 
-`build` also accepts `--kdk`, `--ipsw`, `--sdk`, and `--kclink-dir` for explicit paths. The current supported target is listed by `nai kernel ls`.
+`--from-source` runs `make` in the local XNU checkout for `RELEASE ARM64 VMAPPLE`, then links, packages and registers the kernel. `NAI_XNU_DIR` can also point directly to an existing XNU checkout. `--branch` checks the current branch without changing it.
 
-Registered kernels are written below `$NAI_DATA_DIR/kernels` (default `$HOME/.nai/kernels`). Importing or building a kernel does not modify an image until a later image build binds that kernel as its independent kernel layer.
+The default paths are `$NAI_XNU_DIR/sdk/MacOSX.sdk` and `$NAI_XNU_DIR/work/25F71/kernelcache.release.vma2.macho`. If the workspace has no SDK, the plugin uses Xcode’s selected macOS SDK. To extract the base cache from an IPSW, pass `--ipsw /path/to/restore.ipsw` and install `pyimg4` or `img4tool`.
+
+## Reuse local objects
+
+After a source build, use `--prebuilt-objects` to skip compilation. Keep the local XNU build tree and its link inputs in place. Use `--obj-dir` to select a different `BUILD/obj/RELEASE_ARM64_VMAPPLE` directory. The plugin never downloads object archives. For objects without a Git checkout, `--branch` can only check the target’s default branch name.
+
+The [builder image recipe](https://github.com/nai-virt/naiv/blob/main/images/macos/xnu-builder.Dockerfile) installs the KDK. Before running [kernel.Dockerfile](https://github.com/nai-virt/naiv/blob/main/images/macos/kernel.Dockerfile), supply `nai-kernel` on the builder’s `PATH` and make the SDK, base cache and XNU objects available in its workspace. With those files in the default locations, you can run the same command locally.
+
+```sh
+nai-kernel build 26.5-25F71 --prebuilt-objects --branch naios-26.5 \
+  --out /tmp/nai-out/kernelcache.im4p
+```
+
+`--out` writes a standalone IM4P and leaves the local registry untouched. Omit it to register the kernel for a later image build.
 
 ## License
 
-This plugin is licensed under `GPL-2.0-only`; see [LICENSE](LICENSE). `kclink` keeps its own `GPL-2.0-only` license and attribution in the nai-vm/xnulinux repository.
+[GPL-2.0-only](LICENSE)

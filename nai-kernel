@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""External `nai-kernel` plugin (invoked via `nai kernel <ls|import|build>`).
+"""External `nai-kernel` plugin (invoked via `naiv kernel <ls|import|build>`).
 
-Kept outside the GPL-3.0-or-later `nai` runtime so GPL-2.0-only `kclink` and
+Kept outside the GPL-3.0-or-later `naiv` runtime so GPL-2.0-only `kclink` and
 Apple's KDK build-time linking stay in a separately installed executable.
 """
 
@@ -12,13 +12,14 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -26,6 +27,7 @@ SUPPORTED_LTS_BUILDS = {
     "25F71": {
         "os_version": "26.5",
         "xnu_branch": "naios-26.5",
+        "xnu_dir": "xnu-12377.121.6",
         "kdk_name": "KDK_26.5_25F71.kdk",
         "segaddrs": {
             "__TEXT": "0xfffffe0007008000",
@@ -94,19 +96,41 @@ def validate_kernel_magic(path: Path) -> str:
     )
 
 
-def register_kernel(
+def parse_target(target: str, os_version: str = "") -> tuple[str, str]:
+    prefix, _, build = target.strip().rpartition("-")
+    if not re.fullmatch(r"[0-9]+[A-Z][0-9]+[a-z]?", build) or target.strip().startswith("-"):
+        raise RuntimeError(f"invalid build ID {target!r} (expected 25F71 or 26.5-25F71)")
+    if prefix and not re.fullmatch(r"[0-9]+(?:[.][0-9]+)*", prefix):
+        raise RuntimeError(f"invalid OS version {prefix!r}")
+    known = SUPPORTED_LTS_BUILDS.get(build, {}).get("os_version", "")
+    versions = {v for v in (prefix, os_version, known) if v}
+    if len(versions) > 1:
+        raise RuntimeError(f"conflicting OS versions for {build}: {', '.join(sorted(versions))}")
+    return build, known or prefix or os_version
+
+
+def kernel_name(value: str) -> str:
+    if not value or value in (".", "..") or "/" in value:
+        raise argparse.ArgumentTypeError("kernel name must be a single directory name")
+    return value
+
+
+def save_kernel(
     src_im4p: Path,
     *,
     build: str,
     name: str,
     os_version: str = "",
     xnu_commit: str = "",
+    out: Path | None = None,
 ) -> dict:
     fmt = validate_kernel_magic(src_im4p)
-    dst_dir = kernels_root() / build / name
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_kc = dst_dir / "kernelcache.im4p"
-    shutil.copy2(src_im4p, dst_kc)
+    dst_kc = out or kernels_root() / build / name / "kernelcache.im4p"
+    dst_kc.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst_kc.parent) as td:
+        staged = Path(td) / "kernelcache.im4p"
+        shutil.copyfile(src_im4p, staged)
+        staged.replace(dst_kc)
     digest = sha256_file(dst_kc)
     meta = {
         "name": name,
@@ -119,7 +143,8 @@ def register_kernel(
         "path": str(dst_kc),
         "created_at_unix_ms": int(time.time() * 1000),
     }
-    (dst_dir / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    if out is None:
+        (dst_kc.parent / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
 
 
@@ -153,7 +178,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
 
     print(f"Registered kernels ({root}):")
     if not rows:
-        print("  (none — run `nai kernel import <path.im4p> --build 25F71 --name naios` or `nai kernel build 26.5-25F71 --prebuilt-objects`)")
+        print("  (none — run `naiv kernel import <path.im4p> --build 25F71 --name naios` or `naiv kernel build 26.5-25F71 --prebuilt-objects`)")
     else:
         for r in rows:
             mb = r.get("size_bytes", 0) / (1024 * 1024)
@@ -172,11 +197,12 @@ def cmd_import(args: argparse.Namespace) -> int:
     if not src.is_file():
         print(f"error: kernel file not found: {src}", file=sys.stderr)
         return 1
-    meta = register_kernel(
+    build, ver = parse_target(args.build, args.os_version)
+    meta = save_kernel(
         src,
-        build=args.build,
+        build=build,
         name=args.name,
-        os_version=args.os_version or "",
+        os_version=ver,
         xnu_commit=args.xnu_commit or "",
     )
     if args.json:
@@ -224,7 +250,7 @@ def find_ipsw(ver: str, build: str, explicit: str | None) -> Path:
                 return matches[0]
     raise RuntimeError(
         f"IPSW for macOS {ver} ({build}) not found in {data_dir() / 'cache/ipsw'} or ~/Downloads.\n"
-        f"Pass --ipsw <path> or run `nai image init macos:{ver}-{build}` first."
+        "Pass --ipsw <path> or --base-kc <unpacked.macho>."
     )
 
 
@@ -250,13 +276,13 @@ def extract_base_kc_from_ipsw(ipsw: Path, dest_macho: Path) -> None:
         if shutil.which("img4tool"):
             subprocess.run(
                 ["img4tool", "-e", "-o", str(dest_macho), str(tmp_im4p)],
-                check=True,
+                stdout=sys.stderr, check=True,
             )
             return
         if shutil.which("pyimg4"):
             subprocess.run(
                 ["pyimg4", "im4p", "extract", "-i", str(tmp_im4p), "-o", str(dest_macho)],
-                check=True,
+                stdout=sys.stderr, check=True,
             )
             return
         raise RuntimeError(
@@ -284,56 +310,94 @@ def list_keep_kexts(base_kc: Path) -> list[str]:
     return out
 
 
-def cmd_build(args: argparse.Namespace) -> int:
-    target = args.target.strip()
-    if "-" in target:
-        ver, build = target.split("-", 1)
-    else:
-        build = target
-        ver = SUPPORTED_LTS_BUILDS.get(build, {}).get("os_version", "")
+OBJECT_DIR = Path("BUILD/obj/RELEASE_ARM64_VMAPPLE")
+LINK_PREFIX = "kernel.release.vmapple.link/kernel.release.vmapple"
 
+
+def build_xnu(source: Path, sdk: str, kdk: Path) -> str:
+    if not (source / "Makefile").is_file():
+        raise RuntimeError(f"XNU Makefile not found in {source}. Set NAI_XNU_DIR to the XNU workspace or checkout.")
+    if any(" " in str(path) for path in (source, sdk, kdk)):
+        raise RuntimeError("XNU requires source, SDK and KDK paths without spaces")
+
+    cmd = [
+        "make", f"-j{min(os.cpu_count() or 1, 8)}",
+        f"SDKROOT={sdk}", f"KDKROOT={kdk}",
+        "TARGET_CONFIGS=RELEASE ARM64 VMAPPLE", "BUILD_LTO=1", "BUILD_WERROR=0",
+    ]
+    # Newer Clang versions warn on each reserved identifier in the system headers.
+    if "CFLAGS_EXTRA" not in os.environ:
+        cmd.append("CFLAGS_EXTRA=-Wno-reserved-identifier")
+    # xcrun may not recognize a standalone SDK copied outside Xcode.
+    settings = Path(sdk) / "SDKSettings.plist"
+    if settings.is_file():
+        with settings.open("rb") as f:
+            version = plistlib.load(f).get("Version")
+        if not version:
+            raise RuntimeError(f"missing SDK version in {settings}")
+        cmd.extend([f"SDKVERSION={version}", "PLATFORM=MacOSX"])
+
+    print(f"[nai-kernel] building XNU in {source}...", file=sys.stderr)
+    subprocess.run(cmd, cwd=source, stdout=sys.stderr, check=True)
+    if (source / ".git").exists():
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    return ""
+
+
+def xnu_objects(args: argparse.Namespace, root: Path, lts: dict, sdk: str, kdk: Path) -> tuple[Path, str]:
+    source = root if (root / "Makefile").is_file() else root / "src" / lts["xnu_dir"]
+    obj_dir = source / OBJECT_DIR
+    if args.obj_dir:
+        obj_dir = Path(args.obj_dir).expanduser().resolve()
+        # An explicit object directory may belong to a different checkout.
+        source = obj_dir.parents[2] if obj_dir.parts[-3:] == OBJECT_DIR.parts else None
+
+    if args.branch:
+        if source and (source / ".git").exists():
+            branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=source, text=True).strip()
+        elif args.from_source:
+            raise RuntimeError(f"--branch requires a Git checkout in {source}")
+        else:
+            # Standalone objects have no Git metadata. Only accept the target's default branch.
+            branch = lts["xnu_branch"]
+        if branch != args.branch:
+            raise RuntimeError(f"expected XNU branch {args.branch!r}, found {branch or 'detached HEAD'!r}")
+
+    commit = build_xnu(source, sdk, kdk) if args.from_source else ""
+    required = [
+        "justlto.o", "nonltolink.filelist", "all-kpi.exp", "all-alias.exp", "symbolsets.plist",
+        f"{LINK_PREFIX}.linkarguments", f"{LINK_PREFIX}.linkarchives",
+    ]
+    missing = [path for path in required if not (obj_dir / path).is_file()]
+    if missing:
+        raise RuntimeError(
+            f"missing XNU objects in {obj_dir}: {', '.join(missing)}. "
+            "Pass --obj-dir or set NAI_XNU_DIR and build with --from-source."
+        )
+    return obj_dir, commit
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    build, ver = parse_target(args.target)
     if build not in SUPPORTED_LTS_BUILDS:
         supported = ", ".join(f"{v['os_version']}-{k}" for k, v in SUPPORTED_LTS_BUILDS.items())
-        print(
-            f"error: unsupported macOS Build '{build}' for `nai kernel build` (supported LTS builds: {supported})",
-            file=sys.stderr,
-        )
-        return 1
+        raise RuntimeError(f"unsupported build {build!r} (supported LTS builds: {supported})")
+    if args.from_source and args.obj_dir:
+        raise RuntimeError("--obj-dir cannot be used with --from-source")
 
     lts = SUPPORTED_LTS_BUILDS[build]
-    ver = ver or lts["os_version"]
-
     kdk = find_kdk(ver, build, args.kdk)
     libvmapple = kdk / "System/Library/KernelSupport/libvmapple.os.RELEASE.a"
     if not libvmapple.is_file():
         print(f"error: KDK missing {libvmapple}", file=sys.stderr)
         return 1
 
-    # Discover XNU objects (`--obj-dir`, NAI_XNU_DIR or `~/.nai/xnu`)
-    default_xnu_root = Path(os.environ.get("NAI_XNU_DIR", Path.home() / ".nai/xnu"))
-    obj_dir = Path(args.obj_dir).expanduser().resolve() if args.obj_dir else None
-    if obj_dir is None:
-        cand_obj = default_xnu_root / "src/xnu-12377.121.6/BUILD/obj/RELEASE_ARM64_VMAPPLE"
-        if cand_obj.is_dir():
-            obj_dir = cand_obj
-    if obj_dir is None or not obj_dir.is_dir():
-        if args.prebuilt_objects:
-            rel_url = (
-                f"https://github.com/nai-vm/xnu/releases/download/"
-                f"naios-{ver}-{build}/xnu-objects-{ver}-{build}.tar.zst"
-            )
-            print(
-                f"error: local XNU build objects not found; download prebuilt APSL objects from {rel_url} "
-                f"or pass --obj-dir <BUILD/obj/RELEASE_ARM64_VMAPPLE>",
-                file=sys.stderr,
-            )
-            return 1
-        print(
-            f"error: XNU build objects not found (pass --obj-dir or set NAI_XNU_DIR; "
-            f"see `https://github.com/nai-vm/xnu` branch `{lts['xnu_branch']}`)",
-            file=sys.stderr,
-        )
-        return 1
+    default_xnu_root = Path(os.environ.get("NAI_XNU_DIR", Path.home() / ".nai/xnu")).expanduser().resolve()
+    sdk_path = Path(args.sdk).expanduser() if args.sdk else default_xnu_root / "sdk/MacOSX.sdk"
+    if args.sdk and not sdk_path.is_dir():
+        raise RuntimeError(f"specified --sdk not found: {sdk_path}")
+    sdk_arg = str(sdk_path.resolve()) if sdk_path.is_dir() else "macosx"
+    obj_dir, commit = xnu_objects(args, default_xnu_root, lts, sdk_arg, kdk)
 
     plugin_scripts = Path(__file__).resolve().parent / "scripts"
     if args.kclink_dir:
@@ -362,21 +426,17 @@ def cmd_build(args: argparse.Namespace) -> int:
             base_kc = Path(args.base_kc).expanduser().resolve()
         else:
             cached_base = default_xnu_root / f"work/{build}/kernelcache.release.vma2.macho"
-            if cached_base.is_file():
+            if not args.ipsw and cached_base.is_file():
                 base_kc = cached_base
             else:
                 ipsw = find_ipsw(ver, build, args.ipsw)
                 base_kc = tmp / "kernelcache.release.vma2.macho"
                 extract_base_kc_from_ipsw(ipsw, base_kc)
 
-        sdk_path = (
-            Path(args.sdk).expanduser().resolve()
-            if args.sdk
-            else default_xnu_root / "sdk/MacOSX.sdk"
-        )
-        sdk_arg = str(sdk_path) if sdk_path.is_dir() else "macosx"
+        if not base_kc.is_file() or validate_kernel_magic(base_kc) != "macho":
+            raise RuntimeError(f"expected an unpacked Mach-O base kernelcache at {base_kc}")
 
-        link_args_raw = (obj_dir / "kernel.release.vmapple.link/kernel.release.vmapple.linkarguments").read_text()
+        link_args_raw = (obj_dir / f"{LINK_PREFIX}.linkarguments").read_text()
         link_args = [
             tok
             for tok in link_args_raw.split()
@@ -386,7 +446,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             and not tok.startswith("-Wl,-object_path_lto,")
         ]
         link_archives = (
-            obj_dir / "kernel.release.vmapple.link/kernel.release.vmapple.linkarchives"
+            obj_dir / f"{LINK_PREFIX}.linkarchives"
         ).read_text().split()
 
         slot_macho = tmp / f"kernel.{build}.slot.macho"
@@ -411,31 +471,35 @@ def cmd_build(args: argparse.Namespace) -> int:
             "-o", str(slot_macho),
         ])
         print(f"[nai-kernel] linking slot kernel for {ver} ({build})...", file=sys.stderr)
-        subprocess.run(cmd, cwd=str(obj_dir), check=True)
+        subprocess.run(cmd, cwd=obj_dir, stdout=sys.stderr, check=True)
 
         kexts = list_keep_kexts(base_kc)
         out_macho = tmp / "kernelcache.custom.macho"
         print(f"[nai-kernel] running kclink ({len(kexts)} base kexts)...", file=sys.stderr)
         subprocess.run(
             [sys.executable, str(kclink_py), str(base_kc), str(slot_macho), str(out_macho), "--keep", *kexts],
-            check=True,
+            stdout=sys.stderr, check=True,
         )
 
         out_im4p = tmp / f"kernelcache.{args.name}.im4p"
         print(f"[nai-kernel] wrapping LZFSE IM4P...", file=sys.stderr)
         subprocess.run(
             [sys.executable, str(wrap_im4p_py), "--lzfse", str(out_macho), str(out_im4p)],
-            check=True,
+            stdout=sys.stderr, check=True,
         )
 
-        meta = register_kernel(
+        meta = save_kernel(
             out_im4p,
             build=build,
             name=args.name,
             os_version=ver,
+            xnu_commit=commit,
+            out=args.out.expanduser() if args.out else None,
         )
         if args.json:
             print(json.dumps(meta, indent=2))
+        elif args.out:
+            print(f"Built kernel for {ver}-{build} -> {meta['path']}")
         else:
             print(
                 f"Built & registered kernel '{meta['name']}' ({ver}-{build}, "
@@ -446,7 +510,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        prog="nai kernel",
+        prog="naiv kernel",
         description="External plugin for building, importing, and managing custom naiOS XNU kernels.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -457,19 +521,23 @@ def main() -> int:
     p_imp = sub.add_parser("import", help="Import an existing kernelcache.im4p into ~/.nai/kernels/")
     p_imp.add_argument("path", help="Path to kernelcache.im4p or raw MH_FILESET Mach-O")
     p_imp.add_argument("--build", required=True, help="Exact macOS Build ID (e.g. 25F71)")
-    p_imp.add_argument("--name", default="naios", help="Local kernel name (default: naios)")
+    p_imp.add_argument("--name", type=kernel_name, default="naios", help="Local kernel name (default: naios)")
     p_imp.add_argument("--os-version", default="", help="Optional macOS version (e.g. 26.5)")
     p_imp.add_argument("--xnu-commit", default="", help="Optional XNU git commit hash")
     p_imp.add_argument("--json", action="store_true")
 
-    p_bld = sub.add_parser("build", help="Link & package a custom nai-vm/xnu kernelcache.im4p")
+    p_bld = sub.add_parser("build", help="Link & package a custom nai-virt/xnu kernelcache.im4p")
     p_bld.add_argument("target", help="Target LTS build (e.g. 26.5-25F71)")
-    p_bld.add_argument("--name", default="naios", help="Local kernel name (default: naios)")
-    p_bld.add_argument("--prebuilt-objects", action="store_true", help="Use prebuilt APSL .o objects")
-    p_bld.add_argument("--from-source", action="store_true", help="Build from local XNU source checkout")
+    p_bld.add_argument("--name", type=kernel_name, default="naios", help="Local kernel name (default: naios)")
+    mode = p_bld.add_mutually_exclusive_group()
+    mode.add_argument("--prebuilt-objects", action="store_true", help="Reuse local XNU objects (default)")
+    mode.add_argument("--from-source", action="store_true", help="Run make in the local XNU checkout")
+    p_bld.add_argument("--branch", help="Expected XNU branch (does not switch branches)")
+    p_bld.add_argument("--out", type=Path, help="Write the IM4P to this path instead of registering it")
     p_bld.add_argument("--kdk", default=None, help="Explicit path to Apple KDK")
-    p_bld.add_argument("--ipsw", default=None, help="Explicit path to Apple IPSW")
-    p_bld.add_argument("--base-kc", default=None, help="Explicit unpacked kernelcache.release.vma2.macho")
+    base = p_bld.add_mutually_exclusive_group()
+    base.add_argument("--ipsw", default=None, help="Explicit path to Apple IPSW")
+    base.add_argument("--base-kc", default=None, help="Explicit unpacked kernelcache.release.vma2.macho")
     p_bld.add_argument("--obj-dir", default=None, help="Explicit XNU BUILD/obj/RELEASE_ARM64_VMAPPLE dir")
     p_bld.add_argument("--kclink-dir", default=None, help="Explicit kclink directory")
     p_bld.add_argument("--sdk", default=None, help="Explicit MacOSX.sdk directory")
@@ -486,4 +554,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        print(f"error: {exc.cmd[0]} exited with status {exc.returncode}", file=sys.stderr)
+        raise SystemExit(1)
+    except (RuntimeError, OSError, plistlib.InvalidFileException, zipfile.BadZipFile) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
